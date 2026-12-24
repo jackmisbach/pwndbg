@@ -243,16 +243,41 @@ class x86_64Paging(Paging):
                 page.objfile = self.KERNELDRIVER
                 has_loadable_driver = True
                 continue
-            if not page.execute:
-                if page.write:
-                    page.objfile = self.KERNELBSS
-                else:
-                    page.objfile = self.KERNELRO
+            page.objfile = self.data_section(page)
         if not stack:
             return
         for page in pages:
             if stack in page:
                 page.objfile += " [stack]"
+
+    def _data_bss_without_symbols(self, kbase: int | None) -> list[int]:
+        # the "Kernel data" and "Kernel bss" lines of /proc/iomem are `struct resource`s in .data:
+        #   { u64 start, end; char *name; unsigned long flags; ... }
+        # find them by their flags because finding the names would mean reading most of .rodata
+        rodata = pwndbg.aglib.kernel.vmmap.first_kernel_ro_page()
+        if kbase is None or rodata is None:
+            return []
+        pages = pwndbg.aglib.kernel.vmmap.kernel_vmmap_pages()
+        data = next((page for page in pages if page.start >= rodata.end and page.write), None)
+        phys = self.pagewalk(kbase, virt=False).phys
+        if data is None or phys is None:
+            return []
+        # IORESOURCE_BUSY | IORESOURCE_SYSTEM_RAM, or IORESOURCE_BUSY | IORESOURCE_MEM before v4.6
+        for flags in (0x81000200, 0x80000200):
+            found: dict[bytes, list[int]] = {}
+            for addr in pwndbg.aglib.search.search(
+                flags.to_bytes(8, "little"), mappings=[data], aligned=pwndbg.aglib.arch.ptrsize
+            ):
+                start, end, name = (pwndbg.aglib.memory.u64(addr - off) for off in (24, 16, 8))
+                if start < end:
+                    found[bytes(pwndbg.aglib.memory.string(name))] = [
+                        start - phys + kbase,
+                        end + 1 - phys + kbase,
+                    ]
+                if b"Kernel data" in found and b"Kernel bss" in found:
+                    # before v5.5 "Kernel data" includes .rodata, but that isn't writable
+                    return found[b"Kernel data"] + found[b"Kernel bss"]
+        return []
 
     @pwndbg.lib.cache.cache_until("stop")
     def pagewalk(self, target: int, entry: int | None = None, virt: bool = True) -> PagewalkResult:

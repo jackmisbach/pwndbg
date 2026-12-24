@@ -12,8 +12,10 @@ import pwndbg.aglib.kernel
 import pwndbg.aglib.kernel.vmmap
 import pwndbg.aglib.memory
 import pwndbg.aglib.qemu
+import pwndbg.aglib.symbol
 import pwndbg.aglib.typeinfo
 import pwndbg.lib.cache
+import pwndbg.lib.memory
 from pwndbg.lib.memory import Page
 from pwndbg.lib.regs import BitFlags
 
@@ -246,9 +248,12 @@ class PageTableScan:
 
 class Paging:
     USERLAND = "userland"
+    KERNEL = "kernel"  # unwind tables, freed init memory, padding
     KERNELLAND = "kernel [.text]"
     KERNELRO = "kernel [.rodata]"
+    KERNELDATA = "kernel [.data]"
     KERNELBSS = "kernel [.bss]"
+    KERNELDATABSS = "kernel [.data .bss]"  # when we can't tell them apart
     KERNELDRIVER = "kernel [.driver .bpf]"
     ESPSTACK = "espfix"
     PHYSMAP = "physmap"
@@ -359,6 +364,46 @@ class Paging:
     def handle_kernel_pages(self, pages: tuple[Page, ...]) -> None:
         # this is arch dependent
         raise NotImplementedError()
+
+    def data_section(self, page: Page) -> str:
+        """
+        Name a non-executable page of the kernel image.
+        """
+        if not self.data_bss:
+            return self.KERNELDATABSS if page.write else self.KERNELRO
+        data_start, data_end, bss_start, bss_end = self.data_bss
+        if bss_start <= page.start < bss_end:
+            return self.KERNELBSS
+        if not page.write:
+            return self.KERNELRO
+        return self.KERNELDATA if data_start <= page.start < data_end else self.KERNEL
+
+    @property
+    @pwndbg.lib.cache.cache_until("stop", "objfile")
+    def data_bss(self) -> tuple[int, ...]:
+        """
+        The start and end of .data, then of .bss. Empty if we can't find them.
+        """
+        # kbase makes sure we look again if the kernel reboots with a different KASLR offset
+        result = self._data_bss(self.kbase)
+        if not result:
+            # this can happen when the kernel is booting
+            # make sure it doesn't stick, try to resolve it again later
+            pwndbg.lib.cache.clear_function_cache(self._data_bss)
+        return result
+
+    @pwndbg.lib.cache.cache_until("start", "objfile")
+    def _data_bss(self, kbase: int | None) -> tuple[int, ...]:
+        names = ("_sdata", "_edata", "__bss_start", "__bss_stop")
+        symbols = [pwndbg.aglib.symbol.lookup_symbol_addr(name) for name in names]
+        addrs = [addr for addr in symbols if addr is not None]
+        if len(addrs) != len(names):
+            addrs = self._data_bss_without_symbols(kbase)
+        # on older arm64 kernels .data ends and .bss starts in the same page, call it .data
+        return tuple(pwndbg.lib.memory.round_up(addr, self.page_size) for addr in addrs)
+
+    def _data_bss_without_symbols(self, kbase: int | None) -> list[int]:
+        return []
 
     def _kbase(self, address: int | None) -> int | None:
         if address is None:

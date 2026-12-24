@@ -40,9 +40,25 @@ def _get_name(
     return None
 
 
-def _apply_address_markers(pages: tuple[Page, ...]) -> None:
+def _split_pages(pages: tuple[Page, ...], addrs: tuple[int, ...]) -> tuple[Page, ...]:
+    """
+    .data and .bss share a mapping, give them pages of their own so that they can have names.
+    """
+    result: list[Page] = []
+    for page in pages:
+        # the whole kernel is one executable mapping while it is booting
+        cuts = set() if page.execute else {addr for addr in addrs if page.start < addr < page.end}
+        for cut in sorted(cuts):
+            result.append(Page(page.start, cut - page.start, page.flags, 0, page.arch_ptrsize))
+            page = Page(cut, page.end - cut, page.flags, 0, page.arch_ptrsize)
+        result.append(page)
+    return tuple(result)
+
+
+def _apply_address_markers(pages: tuple[Page, ...]) -> tuple[Page, ...]:
     pi = pwndbg.aglib.kernel.paging
     if pi and pages:
+        pages = _split_pages(pages, pi.data_bss)
         sections = pi.markers()
         # this is needed for context annotations
         for page in pages:
@@ -50,13 +66,17 @@ def _apply_address_markers(pages: tuple[Page, ...]) -> None:
             if name is not None:
                 page.objfile = name
         pi.handle_kernel_pages(pages)
+    return pages
 
 
 def _handle_page_offsets(pages: pwndbg.dbg_mod.MemoryMap) -> None:
     # only handle_offsets when invoked through vmmap command
     kernelrw = (
+        Paging.KERNEL,
         Paging.KERNELRO,
+        Paging.KERNELDATA,
         Paging.KERNELBSS,
+        Paging.KERNELDATABSS,
     )
     prev_objfile, base = "", 0
     for page in pages.ranges():
@@ -357,8 +377,7 @@ def kernel_vmmap() -> tuple[pwndbg.lib.memory.Page, ...]:
     ):
         return ()
 
-    pages = kernel_vmmap_pages()
-    _apply_address_markers(pages)
+    pages = _apply_address_markers(kernel_vmmap_pages())
     if kernel_vmmap_mode == "monitor" and pwndbg.aglib.arch.name == "x86-64":
         # TODO: check version here when QEMU displays the x bit for x64
         # see: https://github.com/pwndbg/pwndbg/pull/3020#issuecomment-2914573242

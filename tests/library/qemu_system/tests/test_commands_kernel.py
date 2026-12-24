@@ -15,8 +15,11 @@ import pwndbg
 import pwndbg.aglib.kernel
 import pwndbg.aglib.kernel.slab
 import pwndbg.aglib.memory
+import pwndbg.aglib.symbol
 import pwndbg.aglib.vmmap
 import pwndbg.color
+import pwndbg.lib.cache
+import pwndbg.lib.memory
 
 P = ParamSpec("P")
 T = TypeVar("T")
@@ -246,6 +249,36 @@ def test_command_kernel_vmmap() -> None:
             "kernel [.bss]",
         )
     )
+
+
+@KernelTest
+@pytest.mark.skipif(
+    not pwndbg.aglib.kernel.has_debug_symbols(), reason="test requires debug symbols"
+)
+def test_command_kernel_vmmap_data_bss() -> None:
+    page_size = pwndbg.aglib.kernel.paging.page_size
+    lookup = pwndbg.aglib.symbol.lookup_symbol_addr
+    sections = {
+        "kernel [.data]": (lookup("_sdata"), lookup("_edata")),
+        "kernel [.bss]": (lookup("__bss_start"), lookup("__bss_stop")),
+    }
+
+    def check_sections() -> None:
+        for name, (start, stop) in sections.items():
+            # not == because the stack can be in .data
+            pages = [page for page in pwndbg.aglib.vmmap.get() if page.objfile.startswith(name)]
+            assert all(page.memsz for page in pages)
+            assert pages[0].start == pwndbg.lib.memory.round_up(start, page_size)
+            assert pages[-1].end == pwndbg.lib.memory.round_up(stop, page_size)
+
+    check_sections()
+
+    gdb.execute("symbol-file", to_string=True)  # disables symbols
+    pwndbg.lib.cache.clear_caches()
+    if pwndbg.aglib.arch.name == "x86-64":
+        check_sections()
+    else:
+        assert "kernel [.data .bss]" in gdb.execute("vmmap", to_string=True)
 
 
 def get_buddy_freelist_elements(out: str) -> list[tuple[int, int | None]]:

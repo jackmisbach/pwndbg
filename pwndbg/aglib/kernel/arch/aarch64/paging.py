@@ -401,10 +401,7 @@ class aarch64Paging(Paging):
             elif self.kbase <= page.start < self.kbase + self.ksize:
                 page.objfile = self.KERNELLAND
                 if not page.execute:
-                    if page.write:
-                        page.objfile = self.KERNELBSS
-                    else:
-                        page.objfile = self.KERNELRO
+                    page.objfile = self.data_section(page)
             if stack and stack in page:
                 page.objfile += " [stack]"
 
